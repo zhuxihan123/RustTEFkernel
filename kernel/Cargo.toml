@@ -1,0 +1,13 @@
+[package]
+name = "RustTEFkernel"
+version = "0.2.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[lib]
+name = "rusttef_kernel"
+crate-type = ["rlib", "staticlib"]
+
+[profile.release]
+panic = "abort"
