@@ -1,256 +1,252 @@
-use std::ffi::{c_int, c_void};
-use std::marker::PhantomData;
-use std::ptr::{self, NonNull};
+//! Borrowed SDK tables and owned paths. No callback outlives the component
+//! library. Both the manifest address and its strings survive Vec relocation.
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::path::Path;
 
-use crate::ffi::{self, LoaderHandle, LoaderOps, ML_SUCCESS, Manifest, ModHandle};
+type Text = *const c_char;
+type ModCallback = unsafe extern "C" fn(*mut Manifest) -> c_int;
+type LoaderCallback = unsafe extern "C" fn(*mut LoaderEntry) -> c_int;
 
-struct Transition(PhantomData<*mut ()>);
+#[repr(C)]
+pub(crate) struct Manifest {
+    path: Text,
+    id: Text,
+    private_dir: Text,
+    logs_dir: Text,
+}
 
-impl Drop for Transition {
-    fn drop(&mut self) {
-        // SAFETY: Only a successful enter constructs a non-Send guard. It
-        // releases the platform lock on the same thread, including early exits.
-        unsafe { ffi::rusttef_leave_transition() }
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct LoaderInfo {
+    pkg_id: Text,
+    version_code: c_int,
+    version: Text,
+    api_version: c_int,
+    plugin_count: c_int,
+    plugins: *const Text,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct LoaderOps {
+    load_mod: Option<ModCallback>,
+    unload_mod: Option<ModCallback>,
+    reload_mod: Option<ModCallback>,
+    init_mod: Option<ModCallback>,
+    multiplayer_info: Option<unsafe extern "C" fn(*mut Manifest) -> *const c_void>,
+    init_ml: Option<LoaderCallback>,
+    cleanup_ml: Option<LoaderCallback>,
+    get_info: Option<unsafe extern "C" fn() -> *const LoaderInfo>,
+}
+
+#[repr(C)]
+pub(crate) struct Entry<I, O> {
+    info: *const I,
+    pub(crate) ops: *const O,
+    package: *mut c_void,
+    private_dir: Text,
+    logs_dir: Text,
+}
+
+type LoaderEntry = Entry<LoaderInfo, LoaderOps>;
+
+pub(crate) struct Paths {
+    private: CString,
+    logs: CString,
+}
+
+fn path_string(path: &Path) -> Result<CString, String> {
+    CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())
+}
+
+impl Paths {
+    fn new(dir: &Path, id: &str) -> Result<Self, String> {
+        Ok(Self {
+            private: path_string(&dir.join("private").join(id))?,
+            logs: path_string(&dir.join("logs").join(id))?,
+        })
     }
 }
 
-impl Transition {
-    fn enter() -> Option<Self> {
-        // SAFETY: The platform lock is static. Nested calls on this thread fail
-        // without acquiring it. Other threads wait until all callbacks return.
-        unsafe { ffi::rusttef_enter_transition() }.then(|| Self(PhantomData))
+impl<I, O> Entry<I, O> {
+    pub(crate) fn new(
+        dir: &Path,
+        id: &str,
+        info: *const I,
+        ops: *const O,
+        package: *mut c_void,
+    ) -> Result<(Box<Self>, Paths), String> {
+        let paths = Paths::new(dir, id)?;
+        let entry = Self {
+            info,
+            ops,
+            package,
+            private_dir: paths.private.as_ptr(),
+            logs_dir: paths.logs.as_ptr(),
+        };
+        Ok((Box::new(entry), paths))
     }
+}
 
-    fn loaders(&self) -> impl DoubleEndedIterator<Item = (usize, *mut LoaderHandle)> + '_ {
-        // SAFETY: Only the lifecycle owner mutates this C list. Removal during
-        // a reverse walk preserves all lower indices. C owns the backing array.
-        let count = unsafe { ffi::tefkernel_get_ml_count() };
-        (0..count).filter_map(|index| {
-            // SAFETY: The accessor checks bounds and returns a live C handle or null.
-            let loader = unsafe { ffi::tefkernel_get_ml_by_index(index) };
-            (!loader.is_null()).then_some((index, loader))
+// SAFETY contract: info and dependency strings are borrowed from the loaded
+// library's get_info table and remain live until the library closes.
+pub(crate) unsafe fn check_info(
+    id: &str,
+    pkg: Text,
+    n: c_int,
+    deps: *const Text,
+    plugins: &[String],
+) -> Result<(), String> {
+    // SAFETY: Checked for null before reading the caller's SDK string.
+    if pkg.is_null() || unsafe { CStr::from_ptr(pkg) }.to_bytes() != id.as_bytes() {
+        return Err(format!("package ID mismatch for {id}"));
+    }
+    if n < 0 || (n > 0 && deps.is_null()) {
+        return Err(format!("invalid dependencies for {id}"));
+    }
+    for i in 0..n as usize {
+        // SAFETY: get_info describes an array of n SDK string pointers.
+        let name = unsafe { *deps.add(i) };
+        if name.is_null() {
+            return Err(format!("empty dependency in {id}"));
+        }
+        // SAFETY: Borrowed until get_info's component unloads.
+        let name = unsafe { CStr::from_ptr(name) }.to_bytes();
+        if !plugins.iter().any(|p| p.as_bytes() == name) {
+            return Err(format!(
+                "missing plugin {} for {id}",
+                String::from_utf8_lossy(name)
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct LoadedMod {
+    manifest: Box<Manifest>,
+    _path: CString,
+    id: CString,
+    _paths: Paths,
+}
+
+impl LoadedMod {
+    fn new(directory: &Path, id: &str) -> Result<Self, String> {
+        let paths = Paths::new(directory, id)?;
+        let path = path_string(&directory.join("mod").join(id))?;
+        let id = CString::new(id).map_err(|e| e.to_string())?;
+        let manifest = Box::new(Manifest {
+            path: path.as_ptr(),
+            id: id.as_ptr(),
+            private_dir: paths.private.as_ptr(),
+            logs_dir: paths.logs.as_ptr(),
+        });
+        Ok(Self {
+            manifest,
+            _path: path,
+            id,
+            _paths: paths,
+        })
+    }
+}
+
+pub(crate) struct Loader {
+    pub(crate) id: String,
+    entry: Box<LoaderEntry>,
+    _paths: Paths,
+    mods: Vec<LoadedMod>,
+}
+
+impl Loader {
+    /// The caller holds the SDK library and package through Loader::drop.
+    /// All callbacks run serially on the original game thread.
+    pub(crate) unsafe fn create(
+        root: &Path,
+        id: &str,
+        ops: *const LoaderOps,
+        package: *mut c_void,
+        plugins: &[String],
+    ) -> Result<Self, String> {
+        // SAFETY: ml_create returns null or a static, aligned ml_ops_t.
+        let ops = unsafe { ops.as_ref() }.ok_or("ml_create returned null")?;
+        let get = ops.get_info.ok_or("missing ml.get_info")?;
+        // SAFETY: get_info is the matching typed function in this table.
+        let info = unsafe { get().as_ref() }.ok_or("null ml_info")?;
+        // SAFETY: Pointers come from the same live ml_info_t.
+        unsafe { check_info(id, info.pkg_id, info.plugin_count, info.plugins, plugins) }?;
+        let (mut entry, paths) = Entry::new(&root.join("modloader"), id, info, ops, package)?;
+        // SAFETY: The boxed entry and its paths remain live through cleanup.
+        if let Some(init) = ops.init_ml
+            && unsafe { init(&raw mut *entry) } != 0
+        {
+            return Err(format!("{id}: init_ml failed"));
+        }
+        Ok(Self {
+            id: id.to_owned(),
+            entry,
+            _paths: paths,
+            mods: Vec::new(),
         })
     }
 
-    fn remove_mods(&self, owner: *mut LoaderHandle, notify: bool) -> c_int {
-        let mut removed: c_int = 0;
-        // SAFETY: The guard excludes other writers and recursive cleanup. The
-        // Loader library, aligned C handle and its manifest live through unload.
-        // The vector is non-owning after erase. Only C frees the removed entry.
-        unsafe {
-            for index in (0..ffi::tefkernel_get_mod_count()).rev() {
-                let handle = ffi::tefkernel_get_mod_by_index(index);
-                if handle.is_null() || (!owner.is_null() && (*handle).owner != owner) {
-                    continue;
-                }
-                if notify && (*handle).state != 0 {
-                    unload(handle);
-                }
-                ffi::rusttef_detach_mod(index);
-                ffi::rusttef_free_mod(handle);
-                removed = removed.saturating_add(1);
+    fn ops(&self) -> &LoaderOps {
+        // SAFETY: The validated static table belongs to the enclosing session.
+        unsafe { &*self.entry.ops }
+    }
+
+    pub(crate) fn load(&mut self, dir: &Path, id: &str) -> Result<(), String> {
+        let callback = self.ops().load_mod.ok_or("missing load_mod")?;
+        let mut item = LoadedMod::new(dir, id)?;
+        // SAFETY: This game-thread call retains the boxed manifest on success.
+        let result = unsafe { callback(&raw mut *item.manifest) };
+        if result != 0 {
+            return Err(format!("{id}: load_mod returned {result}"));
+        }
+        self.mods.push(item);
+        Ok(())
+    }
+
+    pub(crate) fn notify_start(&mut self) -> Result<(), String> {
+        // The legacy SDK deliberately exposes two init_ml notifications, with
+        // load_mod between them. Ownership was established only on the first.
+        if let Some(init) = self.ops().init_ml {
+            // SAFETY: Same loaded table and stable entry as in create.
+            let result = unsafe { init(&raw mut *self.entry) };
+            if result != 0 {
+                return Err(format!("{}: second init_ml returned {result}", self.id));
             }
         }
-        removed
+        Ok(())
     }
-}
 
-unsafe fn operations(loader: *mut LoaderHandle, _guard: &Transition) -> &LoaderOps {
-    // SAFETY: Preparation accepts only SDK entries with static callback tables.
-    // Callers finish this borrow before closing the owning library.
-    unsafe { &*(*(*loader).entry).ops }
-}
-
-unsafe fn unload(handle: *mut ModHandle) {
-    // SAFETY: A pending or registered Mod borrows a live Loader on the current
-    // lifecycle thread. This callback only borrows the C-owned manifest.
-    unsafe {
-        let entry = (*(*handle).owner).entry;
-        if let Some(callback) = (*(*entry).ops).unload_mod {
-            callback((*handle).manifest);
-        }
-    }
-}
-
-struct PendingMod(NonNull<ModHandle>);
-
-impl Drop for PendingMod {
-    fn drop(&mut self) {
-        let handle = self.0.as_ptr();
-        // SAFETY: Preparation gave us the only owning pointer. If load succeeded
-        // but publication failed, undo the callback before C releases its data.
-        unsafe {
-            if (*handle).state == ffi::MOD_LOADED {
-                unload(handle);
-            }
-            ffi::rusttef_free_mod(handle);
-        }
-    }
-}
-
-/// # Safety
-/// The runtime transfers one open library and lends its package until cleanup.
-/// SDK callbacks run synchronously on the calling thread and must not unwind.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rusttef_load_loader(
-    library: *mut c_void,
-    package: *mut c_void,
-) -> *mut LoaderHandle {
-    if library.is_null() {
-        return ptr::null_mut();
-    }
-    let Some(guard) = Transition::enter() else {
-        // SAFETY: A recursive request still transfers a fresh, unregistered library.
-        unsafe { ffi::memdl_close(library) };
-        return ptr::null_mut();
-    };
-    // SAFETY: C consumes the library even on failure. Publication makes the
-    // handle visible during init_ml as in the old SDK. Failed setup returns it
-    // to C exactly once, after withdrawing its index and before any Mod loads.
-    unsafe {
-        let loader = ffi::rusttef_prepare_loader(library, package);
-        if loader.is_null() {
-            return ptr::null_mut();
-        }
-        if ffi::rusttef_publish_loader(loader) {
-            let init = operations(loader, &guard).init_ml;
-            if init.is_none_or(|callback| callback((*loader).entry) == ML_SUCCESS) {
-                return loader;
-            }
-            ffi::rusttef_detach_loader((*loader).index);
-        }
-        ffi::rusttef_free_loader(loader, false);
-    }
-    ptr::null_mut()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rusttef_start_loaders() {
-    let Some(guard) = Transition::enter() else {
-        return;
-    };
-    for (_, loader) in guard.loaders() {
-        // SAFETY: The second SDK notification borrows the same entry on the
-        // startup thread. No ownership or new library registration is involved.
-        unsafe {
-            if let Some(init) = operations(loader, &guard).init_ml {
-                init((*loader).entry);
-            }
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rusttef_reload_loaders() {
-    let Some(guard) = Transition::enter() else {
-        return;
-    };
-    for (_, loader) in guard.loaders() {
-        // SAFETY: As in runtime.c, reload borrows an empty stack manifest on
-        // the watcher or manual reload thread. Cleanup waits for this guard.
-        unsafe {
-            if let Some(reload) = operations(loader, &guard).reload_mod {
-                reload(&mut Manifest::default());
-            }
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rusttef_load_mods() -> c_int {
-    let Some(guard) = Transition::enter() else {
-        return 0;
-    };
-    // SAFETY: The global C vector is initialized under the only writer guard.
-    if !unsafe { ffi::rusttef_init_mod_list() } {
-        return 0;
-    }
-    guard.remove_mods(ptr::null_mut(), true);
-    let mut loaded: c_int = 0;
-    for (_, loader) in guard.loaders() {
-        // SAFETY: The current Loader owns the SDK callbacks for the whole batch.
-        let Some(load) = (unsafe { operations(loader, &guard) }).load_mod else {
-            continue;
+    pub(crate) fn init_mods(&mut self, mut report: impl FnMut(String)) {
+        let Some(init) = self.ops().init_mod else {
+            return;
         };
-        // SAFETY: C builds a dedicated list from this Loader's package ID.
-        let ids = unsafe { ffi::rusttef_enabled_ids(loader) };
-        for &id in ids.entries() {
-            // SAFETY: C copies the live NUL-terminated ID and reserves a slot
-            // before invoking user code. The new handle is uniquely owned until
-            // a successful push transfers it to the global C list.
-            unsafe {
-                let Some(handle) = NonNull::new(ffi::rusttef_prepare_mod(loader, id)) else {
-                    continue;
-                };
-                let pending = PendingMod(handle);
-                if load((*handle.as_ptr()).manifest) != ML_SUCCESS {
-                    continue;
-                }
-                (*handle.as_ptr()).state = ffi::MOD_LOADED;
-                if ffi::rusttef_publish_mod(handle.as_ptr()) {
-                    std::mem::forget(pending);
-                    loaded = loaded.saturating_add(1);
-                }
+        for item in &mut self.mods {
+            // SAFETY: Each manifest is still owned by its successful load.
+            let result = unsafe { init(&raw mut *item.manifest) };
+            if result != 0 {
+                report(format!("{:?}: init_mod returned {result}", item.id));
             }
         }
     }
-    loaded
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rusttef_init_mods() -> c_int {
-    let Some(guard) = Transition::enter() else {
-        return 0;
-    };
-    let mut initialized: c_int = 0;
-    // SAFETY: Registered C handles keep their Loader and manifest through this
-    // synchronous callback. No Rust reference to a mutable handle spans it.
-    unsafe {
-        for index in 0..ffi::tefkernel_get_mod_count() {
-            let handle = ffi::tefkernel_get_mod_by_index(index);
-            if handle.is_null() || (*handle).state != ffi::MOD_LOADED {
-                continue;
-            }
-            let init = operations((*handle).owner, &guard).init_mod;
-            if init.is_none_or(|callback| callback((*handle).manifest) == ML_SUCCESS) {
-                (*handle).state = ffi::MOD_INITIALIZED;
-                initialized = initialized.saturating_add(1);
-            } else {
-                (*handle).state = ffi::MOD_ERROR;
-            }
-        }
-    }
-    initialized
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rusttef_cleanup_mods() -> c_int {
-    Transition::enter().map_or(0, |guard| guard.remove_mods(ptr::null_mut(), true))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rusttef_cleanup_loaders(owner: *mut LoaderHandle) {
-    let Some(guard) = Transition::enter() else {
-        return;
-    };
-    for (index, loader) in guard.loaders().rev() {
-        if !owner.is_null() && loader != owner {
-            continue;
-        }
-        // SAFETY: Only a live registry entry is dereferenced. The original
-        // cleanup_ml owns bulk shutdown (including Lua's global callbacks).
-        // Retire the Mod handles before unmapping the library and its SDK table.
+impl Drop for Loader {
+    fn drop(&mut self) {
+        // SAFETY: The session drops loaders first, while entry, manifests,
+        // package and code still live. cleanup_ml owns bulk disposal if present.
         unsafe {
-            ffi::rusttef_detach_loader(index);
-            let cleanup = operations(loader, &guard).cleanup_ml;
-            if let Some(callback) = cleanup {
-                callback((*loader).entry);
+            if let Some(cleanup) = self.ops().cleanup_ml {
+                cleanup(&raw mut *self.entry);
+            } else if let Some(unload) = self.ops().unload_mod {
+                for item in self.mods.iter_mut().rev() {
+                    unload(&raw mut *item.manifest);
+                }
             }
-            guard.remove_mods(loader, cleanup.is_none());
-            ffi::rusttef_free_loader(loader, true);
-        }
-        if !owner.is_null() {
-            break;
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

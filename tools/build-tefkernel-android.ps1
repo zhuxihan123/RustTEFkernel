@@ -1,255 +1,209 @@
+#requires -Version 7.0
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][string]$TefSource,
+    [Parameter(Mandatory,ParameterSetName='Snapshot')][string]$TefSource,
+    [Parameter(Mandatory,ParameterSetName='ThirdParty')][string]$ShadowHookSource,
     [Parameter(Mandatory)][string]$NdkRoot,
     [Parameter(Mandatory)][string]$CMakeBin,
-    [string]$HostZig,
-    [string]$AndroidLoader
+    [switch]$TestOnly
 )
 
-$ErrorActionPreference = "Stop"
+$ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
-$kernel = Join-Path $repo "kernel"
-$baseCommit = "923fe11bd5c9536cdb3e4603a8d18d1fcd9aec4a"
-$kernelAsset = "TEFManager/composeApp/src/androidMain/assets/tefkernel.zip"
-$libraryName = "libtefkernel.android.arm64-v8a.so"
-$stage = Join-Path $repo ("临时文件/tefkernel/run-" + [Guid]::NewGuid().ToString("N"))
-$dist = Join-Path $repo "dist"
-$archive = Join-Path $stage "tef-source.tar"
-$source = Join-Path $stage "TEFKernel"
-$rustTarget = Join-Path $stage "rust-target"
-$bridge = Join-Path $kernel "bridge"
+$manifest = Join-Path $repo 'kernel/Cargo.toml'
+$work = Join-Path $repo 'target/tefkernel-android'
+$target = 'aarch64-linux-android'
+$libraryName = 'libtefkernel.android.arm64-v8a.so'
+$baseCommit = '923fe11bd5c9536cdb3e4603a8d18d1fcd9aec4a'
+$source = Join-Path $work "shadowhook-$baseCommit"
+$build = Join-Path $work 'shadowhook-build'
+if ($ShadowHookSource) {
+    $source = (Resolve-Path -LiteralPath $ShadowHookSource).Path
+    $build = Join-Path $work 'shadowhook-external-build'
+    $baseCommit = $null
+}
 $ndk = (Resolve-Path -LiteralPath $NdkRoot).Path
-$cmakeBinPath = (Resolve-Path -LiteralPath $CMakeBin).Path
-$cmake = Join-Path $cmakeBinPath "cmake.exe"
-$ninja = Join-Path $cmakeBinPath "ninja.exe"
-$llvm = Join-Path $ndk "toolchains/llvm/prebuilt/windows-x86_64/bin"
-$clang = Join-Path $llvm "clang.exe"
-$nm = Join-Path $llvm "llvm-nm.exe"
-$readelf = Join-Path $llvm "llvm-readelf.exe"
-$manifest = Join-Path $kernel "Cargo.toml"
-$itemProbe = Join-Path $stage "item-registry-probe.c"
+$llvm = Join-Path $ndk 'toolchains/llvm/prebuilt/windows-x86_64/bin'
+$cmake = Join-Path (Resolve-Path -LiteralPath $CMakeBin).Path 'cmake.exe'
+$ninja = Join-Path (Split-Path -Parent $cmake) 'ninja.exe'
 
 function Invoke-Checked([string]$Program, [string[]]$ToolArguments) {
     & $Program @ToolArguments
-    if ($LASTEXITCODE -ne 0) {
-        throw "$(Split-Path -Leaf $Program) exited with code $LASTEXITCODE"
-    }
+    if ($LASTEXITCODE -ne 0) { throw "$Program exited with code $LASTEXITCODE" }
 }
 
-function Build-Native([string]$BuildDir, [string]$RustArchive) {
+function Export-ShadowHook {
+    # Export only the pinned third-party tree, independent of local TEF edits.
+    $archive = Join-Path $work 'shadowhook.zip'
+    $mtime = Invoke-Checked git @('-C', $TefSource, '--no-replace-objects', 'show', '-s', '--format=%cI', $baseCommit)
+    Invoke-Checked git @(
+        '-C', $TefSource, '--no-replace-objects', 'archive', '--format=zip',
+        "--mtime=$mtime", "--output=$archive", "${baseCommit}:TEFKernel/libs/shadowhook"
+    )
+    $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+    try {
+        [IO.Compression.ZipFileExtensions]::ExtractToDirectory($zip, $source, $true)
+        # Upstream CMake globs its inputs. Refuse extra files in a stale cache.
+        $files = @(Get-ChildItem -LiteralPath $source -File -Recurse -Force)
+        if ($files.Count -ne @($zip.Entries | Where-Object Name).Count) {
+            throw "Unexpected ShadowHook files under $source"
+        }
+    } finally { $zip.Dispose() }
+}
+
+function Build-ShadowHook {
+    if ($TefSource) { Export-ShadowHook }
     Invoke-Checked $cmake @(
-        "-S", $source, "-B", $BuildDir, "-G", "Ninja", "-DCMAKE_MAKE_PROGRAM=$ninja",
+        '-S', $source, '-B', $build, '-G', 'Ninja', "-DCMAKE_MAKE_PROGRAM=$ninja",
         "-DCMAKE_TOOLCHAIN_FILE=$ndk/build/cmake/android.toolchain.cmake",
-        "-DANDROID_ABI=arm64-v8a", "-DANDROID_PLATFORM=android-24",
-        "-DCMAKE_BUILD_TYPE=Release", "-DRUSTTEF_ARCHIVE=$RustArchive"
+        '-DANDROID_ABI=arm64-v8a', '-DANDROID_PLATFORM=android-24',
+        '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_POSITION_INDEPENDENT_CODE=ON'
     )
-    Invoke-Checked $cmake @("--build", $BuildDir, "--parallel", "6", "--target", "tefkernel")
+    Invoke-Checked $cmake @('--build', $build, '--parallel', '6', '--target', 'shadowhook')
 }
 
-function Write-ItemProbeSource {
-    # Link only the original registry functions. Game hooks require a running Terraria process.
-    $file = Join-Path $source "src/terraria/common/content/item_manager.c"
-    $code = [IO.File]::ReadAllText($file).Replace("`r`n", "`n")
-    $sections = @(
-        @('/*******************************************************************************', 'static terraria_item_handle_t unknown_item;'),
-        @('#define TEF_PREFIX_DECL_MAX', 'static void prefix_set_entry('),
-        @('static int compare_item(', 'static void resize_array('),
-        @('void terraria_item_manager_destroy()', 'void terraria_item_manager_init_texture2d()'),
-        @('terraria_item_handle_t *terraria_item_manager_get_item(int runtime_id)', 'tefstd_vector_t *terraria_item_manager_get_items()'),
-        @('terraria_item_handle_t *terraria_item_manager_find_item(const char *loader,', 'terraria_item_handle_t *terraria_item_manager_unknown_item()')
+function Build-Kernel {
+    # Rust links with -nodefaultlibs. ShadowHook uses Clang's __clear_cache.
+    $builtins = Invoke-Checked "$llvm/clang.exe" @("--target=${target}24", '-print-libgcc-file-name')
+    $flags = $androidFlags + @("-Lnative=$build", "-Clink-arg=$builtins")
+    $options = @(
+        '--manifest-path', $manifest, '--locked', '--target', $target,
+        '--target-dir', (Join-Path $work 'cargo'), '--lib', '--message-format=json-render-diagnostics'
     )
-    $parts = foreach ($section in $sections) {
-        $start = $code.IndexOf($section[0], [StringComparison]::Ordinal)
-        if ($start -lt 0) { throw "Item fixture start missing: $($section[0])" }
-        $end = $code.IndexOf($section[1], $start, [StringComparison]::Ordinal)
-        if ($end -lt 0) { throw "Item fixture end missing: $($section[1])" }
-        $code.Substring($start, $end - $start)
+    if ($TestOnly) {
+        $command = @('test', '--no-run')
+        # Keep the Windows linker command below the ANSI response-file limit
+        # even when the NDK path includes non-ASCII characters.
+        $flags += '-Ccodegen-units=1'
+    } else {
+        $command = @('build', '--release')
+        $flags += "-Clink-arg=-Wl,-soname,$libraryName"
     }
-    $parts | Set-Content -LiteralPath $itemProbe -Encoding utf8NoBOM
+    $savedFlags = $env:CARGO_ENCODED_RUSTFLAGS
+    try {
+        $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
+        $messages = Invoke-Checked cargo ($command + $options)
+    } finally { $env:CARGO_ENCODED_RUSTFLAGS = $savedFlags }
+    foreach ($line in $messages) {
+        $item = $line | ConvertFrom-Json
+        if ($item.reason -ne 'compiler-artifact' -or $item.target.name -ne 'rusttef_kernel') { continue }
+        if ($TestOnly -and $item.executable) { return $item.executable }
+        foreach ($file in $item.filenames) {
+            if ($file.EndsWith('.so')) { return $file }
+        }
+    }
+    throw 'Cargo did not produce the expected kernel artifact'
 }
 
-function Build-Probe(
-    [string]$Compiler,
-    [string[]]$CompilerArguments,
-    [string]$Output,
-    [string]$RustArchive,
-    [string[]]$LinkArguments = @()
-) {
-    $argsForProbe = $CompilerArguments + @(
-        "-std=gnu17", "-O2", "-DNDEBUG", "-DIS_TEFKERNEL_BUILD=1",
-        "-I$source/include", "-I$source/src", "-I$bridge",
-        "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
-        (Join-Path $kernel "tests/abi_probe.c"),
-        (Join-Path $kernel "tests/legacy_loader.c"),
-        (Join-Path $kernel "tests/mod_faults.c"),
-        (Join-Path $kernel "tests/content_probe.c"),
-        $itemProbe,
-        (Join-Path $source "src/terraria/common/save/tef_save_format.c"),
-        (Join-Path $source "src/modloader/modloader_core.c"),
-        (Join-Path $source "src/runtime.c"),
-        (Join-Path $source "src/tefstd/vector.c"),
-        (Join-Path $source "src/tefstd/hashmap.c")
+function Build-TestLoader {
+    $loader = Join-Path $work 'legacy_loader.so'
+    $fixture = Join-Path $work 'fixture'
+    Invoke-Checked rustc ($androidFlags + @(
+        '--edition=2024', '--target', $target, '--crate-type=cdylib',
+        '-Copt-level=2', '-Cpanic=abort', '-Cstrip=symbols',
+        (Join-Path $repo 'kernel/fixtures/legacy_loader.rs'), '-o', $loader
+    ))
+    Test-AndroidBinary $loader
+    $exports = Invoke-Checked "$llvm/llvm-nm.exe" @('--defined-only', '--dynamic', $loader)
+    foreach ($slot in @('tefstd_vector_init', 'tefstd_vector_destroy', 'tefpkg_get_entry_info')) {
+        if (!($exports -cmatch " [BD] $slot$")) { throw "Missing writable SDK slot $slot" }
+    }
+    if (!($exports -cmatch ' T ml_create$')) { throw 'Missing test Loader factory' }
+    Invoke-Checked cargo @(
+        'run', '--manifest-path', $manifest, '--locked', '--example', 'package_fixture',
+        '--target-dir', (Join-Path $work 'cargo'), '--', $loader, $fixture
     )
-    if ($RustArchive) {
-        $argsForProbe += @("-DRUSTTEF_KERNEL", (Join-Path $bridge "enabled.c"), $RustArchive)
-    }
-    Invoke-Checked $Compiler ($argsForProbe + $LinkArguments + @("-o", $Output))
+    Write-Host "Android test workspace: $fixture"
 }
 
-function Get-Exports([string]$Library) {
-    $symbols = Invoke-Checked $nm @("--defined-only", "--dynamic", "--format=posix", $Library)
-    foreach ($symbol in $symbols) {
-        if ($symbol) { ($symbol -split " +", 3)[0..1] -join " " }
+function Test-AndroidBinary([string]$File) {
+    $elf = Invoke-Checked "$llvm/llvm-readelf.exe" @('-Whld', $File)
+    if (!($elf -match 'Machine:\s+AArch64') -or !($elf -match 'Class:\s+ELF64')) {
+        throw 'Expected an Android ARM64 binary'
+    }
+    $segments = $elf -match '^\s*LOAD\s+'
+    if (!$segments -or ($segments -notmatch '\s0x4000\s*$')) { throw 'Expected ELF segments aligned to 16 KiB' }
+    if ($TestOnly) { return }
+    if (!(($elf -match 'SONAME') -cmatch [regex]::Escape("[$libraryName]"))) { throw 'Unexpected kernel SONAME' }
+    foreach ($entry in ($elf -match 'NEEDED')) {
+        if ($entry -notmatch '\[lib(c|dl|m|log|android)\.so\]') { throw "Unexpected dependency $entry" }
+    }
+    $symbols = Invoke-Checked "$llvm/llvm-nm.exe" @('--defined-only', '--dynamic', $File)
+    foreach ($name in @('JNI_OnLoad', 'memdl_open', 'tefstd_vector_init')) {
+        if (!($symbols -cmatch " T $name$")) { throw "Missing kernel export $name" }
     }
 }
 
-function Add-ZipFile($Zip, [string]$From, [string]$Name) {
-    [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($Zip, $From, $Name) | Out-Null
-}
-
-foreach ($program in @($cmake, $ninja, $clang, $nm, $readelf)) {
-    if (-not (Test-Path -LiteralPath $program -PathType Leaf)) { throw "Missing tool $program" }
-}
-
-New-Item -ItemType Directory -Force -Path $stage, $dist | Out-Null
-$envNames = @("TMP", "TEMP", "ZIG_LOCAL_CACHE_DIR", "ZIG_GLOBAL_CACHE_DIR")
-$savedEnv = @{}
-foreach ($name in $envNames) { $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name) }
-$env:TEMP = $stage
-$env:TMP = $stage
-try {
-    Invoke-Checked "git" @("-C", $TefSource, "-c", "core.autocrlf=false", "archive", "--format=tar", "-o", $archive, $baseCommit, "TEFKernel", $kernelAsset)
-    Invoke-Checked "tar" @("-xf", $archive, "-C", $stage)
-    $baselineDir = Join-Path $stage "baseline"
-    Build-Native $baselineDir ""
-
-    $patch = Join-Path $bridge "tefkernel.patch"
-    # The extracted source lives under the parent checkout. Keep patch paths
-    # relative to TEFKernel so Git cannot silently skip them as outside the prefix.
-    Invoke-Checked "git" @("-C", $source, "--work-tree=.", "apply", "--check", $patch)
-    Invoke-Checked "git" @("-C", $source, "--work-tree=.", "apply", $patch)
-    if (!(Select-String -LiteralPath (Join-Path $source "CMakeLists.txt") -SimpleMatch "RUSTTEF_ARCHIVE" -Quiet)) {
-        throw "The RustTEFkernel build patch was not applied"
+function Write-Notices([string]$Destination, $Packages) {
+    New-Item -ItemType Directory -Path $Destination | Out-Null
+    Copy-Item -LiteralPath "$repo/LICENSE" -Destination "$Destination/RustTEFkernel-AGPL-3.0.txt"
+    foreach ($library in @('xdl', 'lss')) {
+        Copy-Item -LiteralPath "$source/third_party/$library/LICENSE" -Destination "$Destination/$library.txt"
     }
-    $targetBridge = Join-Path $source "rusttef"
-    New-Item -ItemType Directory -Path $targetBridge | Out-Null
-    foreach ($file in @("enabled.c", "rusttef.h", "lifecycle.h", "mods.inc", "loaders.inc", "items.h", "save.h")) {
-        Copy-Item -LiteralPath (Join-Path $bridge $file) -Destination $targetBridge
+    $headers = foreach ($file in @('shadowhook.c', 'third_party/bsd/queue.h', 'third_party/bsd/tree.h')) {
+        $file
+        [IO.File]::ReadAllText("$source/$file") -split '\r?\n\r?\n', 2 | Select-Object -First 1
     }
-
-    $cargoArgs = @("build", "--manifest-path", $manifest, "--locked", "--offline",
-                   "--release", "--lib", "--target-dir", $rustTarget)
-    Invoke-Checked "cargo" ($cargoArgs + @("--target", "aarch64-linux-android"))
-    $rustArchive = Join-Path $rustTarget "aarch64-linux-android/release/librusttef_kernel.a"
-    $candidateDir = Join-Path $stage "candidate"
-    Build-Native $candidateDir $rustArchive
-
-    $baseline = Join-Path $baselineDir $libraryName
-    $candidate = Join-Path $candidateDir $libraryName
-    $baselineExports = @(Get-Exports $baseline)
-    $candidateExports = @(Get-Exports $candidate)
-    if (!$baselineExports -or !$candidateExports) {
-        throw "No dynamic symbols found in an Android library"
-    }
-    $exportDiff = Compare-Object $baselineExports $candidateExports -CaseSensitive
-    if ($exportDiff) {
-        $exportDiff | Format-Table | Out-String | Write-Host
-        throw "Candidate changed a legacy dynamic symbol name or type"
-    }
-    Write-Host "Legacy dynamic symbols matched: $($candidateExports.Count)"
-    Invoke-Checked $readelf @("--file-header", "--program-headers", "--dynamic", $candidate) |
-        Set-Content -Encoding utf8 -LiteralPath (Join-Path $stage "candidate-elf.txt")
-
-    $androidArgs = @("--target=aarch64-linux-android24")
-    Write-ItemProbeSource
-    Build-Probe $clang $androidArgs (Join-Path $stage "abi-probe-c") ""
-    Build-Probe $clang $androidArgs (Join-Path $stage "abi-probe-rust") $rustArchive
-
-    if ($AndroidLoader) {
-        # The legacy SDK exports writable function pointers with the same names
-        # as kernel functions. A name match alone does not prove registration.
-        $loaderPath = (Resolve-Path -LiteralPath $AndroidLoader).Path
-        $symbols = Invoke-Checked $readelf @("--dyn-syms", "--wide", $loaderPath)
-        $slots = foreach ($symbol in $symbols) {
-            if ($symbol -cmatch '^\s*\d+:\s+\w+\s+8\s+OBJECT\s+GLOBAL\s+DEFAULT\s+\d+\s+(\w+)$') {
-                $name = $Matches[1]
-                if ("$name T" -cin $baselineExports -or "$name W" -cin $baselineExports) { $name }
+    $headers | Set-Content -LiteralPath "$Destination/ShadowHook.txt" -Encoding utf8NoBOM
+    $licenses = foreach ($package in $Packages) {
+        if (!$package.source) { continue }
+        "$($package.name) $($package.version)  $($package.license)  $($package.repository)"
+        $directory = Split-Path -Parent $package.manifest_path
+        foreach ($file in (Get-ChildItem -LiteralPath $directory -File | Sort-Object Name)) {
+            if ($file.Name -match '^(LICENSE|COPYING|COPYRIGHT|NOTICE|UNLICENSE)') {
+                [IO.File]::ReadAllText($file.FullName)
             }
         }
-        if (!$slots) { throw "No matching 64-bit Loader function pointer variables" }
-        $slots | Sort-Object -CaseSensitive -Unique | Set-Content -Encoding ascii -LiteralPath (Join-Path $stage "shared-symbols.txt")
-        Invoke-Checked $clang ($androidArgs + @(
-            "-std=gnu17", "-O2", "-DNDEBUG", "-DIS_TEFKERNEL_BUILD=1", "-I$source/include", "-I$source/src",
-            (Join-Path $kernel "tests/android_loader.c"), "-o", (Join-Path $stage "loader-binary-probe"), "-ldl"
-        ))
     }
-
-    if ($HostZig) {
-        $zig = (Resolve-Path -LiteralPath $HostZig).Path
-        $env:ZIG_LOCAL_CACHE_DIR = Join-Path $stage "zig-local"
-        $env:ZIG_GLOBAL_CACHE_DIR = Join-Path $stage "zig-global"
-        Invoke-Checked "cargo" ($cargoArgs + @("--target", "x86_64-pc-windows-gnu"))
-        $hostArchive = Join-Path $rustTarget "x86_64-pc-windows-gnu/release/librusttef_kernel.a"
-        $hostArgs = @("cc", "-target", "x86_64-windows-gnu")
-        $sysroot = Invoke-Checked "rustc" @("--print", "sysroot")
-        $hostRuntime = Join-Path $sysroot "lib/rustlib/x86_64-pc-windows-gnu/lib/self-contained"
-        $hostLinks = @("-L$hostRuntime", "-lgcc_eh", "-lkernel32", "-lntdll", "-luserenv",
-                       "-lws2_32", "-ldbghelp", "-lsynchronization")
-        $probeC = Join-Path $stage "abi-probe-c.exe"
-        $probeRust = Join-Path $stage "abi-probe-rust.exe"
-        Build-Probe $zig $hostArgs $probeC ""
-        Build-Probe $zig $hostArgs $probeRust $hostArchive $hostLinks
-        $scratchC = Join-Path $stage "fixture-c"
-        $scratchRust = Join-Path $stage "fixture-rust"
-        New-Item -ItemType Directory -Path $scratchC, $scratchRust | Out-Null
-        $traceC = @(Invoke-Checked $probeC @($scratchC))
-        $traceRust = @(Invoke-Checked $probeRust @($scratchRust, "--read-saves", $scratchC))
-        if (($traceC -join "`n") -cne ($traceRust -join "`n")) {
-            throw "Legacy and Rust Loader fixture traces differ"
-        }
-        $traceRust | Set-Content -Encoding utf8 -LiteralPath (Join-Path $stage "fixture-trace.txt")
-        $traceRust | Write-Host
-        $faultDir = Join-Path $stage "fixture-faults"
-        New-Item -ItemType Directory -Path $faultDir | Out-Null
-        $faultTrace = @(Invoke-Checked $probeRust @($faultDir, "--faults"))
-        $faultTrace | Set-Content -Encoding utf8 -LiteralPath (Join-Path $stage "fixture-faults.txt")
-        $faultTrace | Write-Host
-    }
-
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $oldPackage = [IO.Compression.ZipFile]::OpenRead((Join-Path $stage $kernelAsset))
-    try {
-        $reader = [IO.StreamReader]::new($oldPackage.GetEntry("info.json").Open())
-        try { $info = $reader.ReadToEnd() | ConvertFrom-Json -AsHashtable } finally { $reader.Dispose() }
-    } finally { $oldPackage.Dispose() }
-    $rustPackage = (Invoke-Checked "cargo" @("metadata", "--no-deps", "--format-version=1", "--locked",
-                                            "--offline", "--manifest-path", $manifest) | ConvertFrom-Json).packages[0]
-    $info["rusttefName"] = $rustPackage.name
-    $info["rusttefVersion"] = $rustPackage.version
-    $info["tefSourceCommit"] = $baseCommit
-    $info["preview"] = $true
-    $infoPath = Join-Path $stage "info.json"
-    $info | ConvertTo-Json | Set-Content -LiteralPath $infoPath -Encoding utf8NoBOM
-
-    $zipName = "$($rustPackage.name)-$($rustPackage.version)-Android-arm64-preview.zip"
-    $zipPath = Join-Path $stage $zipName
-    $package = [IO.Compression.ZipFile]::Open($zipPath, "Create")
-    try {
-        Add-ZipFile $package $infoPath "info.json"
-        Add-ZipFile $package $candidate $libraryName
-        Add-ZipFile $package (Join-Path $source "LICENSE") "notices/TEFKernel-AGPL-3.0.txt"
-        Add-ZipFile $package (Join-Path $source "src/memdl/LICENSE") "notices/memdl.txt"
-        Add-ZipFile $package (Join-Path $source "libs/libffi/LICENSE") "notices/libffi.txt"
-        Add-ZipFile $package (Join-Path $source "libs/shadowhook/third_party/xdl/LICENSE") "notices/xdl.txt"
-        Add-ZipFile $package (Join-Path $source "libs/shadowhook/third_party/lss/LICENSE") "notices/lss.txt"
-    } finally { $package.Dispose() }
-
-    $published = Join-Path $dist $zipName
-    Copy-Item -LiteralPath $zipPath -Destination $published
-    Write-Host "Kernel preview: $published"
-    Write-Host "Build and test files: $stage"
-    Get-FileHash -Algorithm SHA256 -LiteralPath $baseline, $candidate, $published
-} finally {
-    foreach ($name in $envNames) { [Environment]::SetEnvironmentVariable($name, $savedEnv[$name]) }
+    $licenses | Set-Content -LiteralPath "$Destination/Rust-dependencies.txt" -Encoding utf8NoBOM
 }
+
+New-Item -ItemType Directory -Force -Path $work | Out-Null
+$androidFlags = @(
+    "-Clinker=$llvm/clang.exe", "-Clink-arg=--target=${target}24",
+    '-Clink-arg=-Wl,-z,max-page-size=16384', '-Clink-arg=-Wl,--no-undefined'
+)
+Build-ShadowHook
+if ($TestOnly) { Build-TestLoader }
+$binary = Build-Kernel
+Test-AndroidBinary $binary
+if ($TestOnly) {
+    $testPath = Join-Path $work 'kernel-tests'
+    Copy-Item -LiteralPath $binary -Destination $testPath -Force
+    Get-FileHash -Algorithm SHA256 -LiteralPath $testPath
+    return
+}
+
+$metadata = Invoke-Checked cargo @(
+    'metadata', '--manifest-path', $manifest, '--format-version=1',
+    '--locked', '--offline', '--filter-platform', $target
+) | ConvertFrom-Json
+$kernel = $metadata.packages | Where-Object id -EQ $metadata.resolve.root
+$stage = Join-Path $repo ("临时文件/tefkernel/" + [Guid]::NewGuid().ToString('N'))
+$package = Join-Path $stage 'package'
+$dist = Join-Path $repo 'dist'
+New-Item -ItemType Directory -Force -Path $dist, $package | Out-Null
+Copy-Item -LiteralPath $binary -Destination "$package/$libraryName"
+Write-Notices "$package/notices" $metadata.packages
+[ordered]@{
+    version = $kernel.version
+    versionCode = 0
+    rusttefName = $kernel.name
+    rusttefVersion = $kernel.version
+    shadowHookSourceCommit = $baseCommit
+    preview = $true
+    compatibilityVerified = $false
+    warning = '开发测试包，旧 Mod 和真实存档兼容性尚未验证，请勿用于正式存档。'
+} | ConvertTo-Json | Set-Content -LiteralPath "$package/info.json" -Encoding utf8NoBOM
+$name = "$($kernel.name)-$($kernel.version)-Android-arm64.zip"
+$zipPath = Join-Path $stage $name
+[IO.Compression.ZipFile]::CreateFromDirectory($package, $zipPath)
+$zip = [IO.Compression.ZipFile]::OpenRead($zipPath)
+try {
+    $library = $zip.GetEntry($libraryName)
+    if (!$zip.GetEntry('info.json') -or !$library -or $library.Length -ne (Get-Item $binary).Length) {
+        throw 'Invalid kernel ZIP layout'
+    }
+} finally { $zip.Dispose() }
+Copy-Item -LiteralPath $zipPath -Destination "$dist/$name" -Force
+Get-FileHash -Algorithm SHA256 -LiteralPath $binary, "$dist/$name"

@@ -1,62 +1,81 @@
-// The old kernel consumes up to 255 bytes per fgets call, including any LF.
-pub(crate) const RECORD_CAPACITY: usize = 256;
+//! Both legacy readers used fgets(line, 256, ...). A long line therefore
+//! becomes multiple records, including when the newline is the 256th byte.
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::Path;
 
-// A true result leaves a nonempty C string at the start of the buffer.
-pub(crate) fn terminate_mod_id(record: &mut [u8; RECORD_CAPACITY]) -> bool {
-    if matches!(record[0], 0 | b'\r' | b'\n' | b'#' | b';') {
-        return false;
+pub(crate) fn list(directory: &Path) -> io::Result<Vec<String>> {
+    let file = crate::open_file(&directory.join("enables.txt"))?;
+    parse(BufReader::new(file))
+}
+
+pub(crate) fn mods(directory: &Path) -> io::Result<Vec<String>> {
+    match list(directory) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        result => result,
     }
+}
 
-    let Some(terminator) = record
-        .iter_mut()
-        .find(|byte| matches!(**byte, 0 | b'\r' | b'\n'))
-    else {
-        return false;
-    };
-    *terminator = 0;
-    true
+fn parse(mut input: impl BufRead) -> io::Result<Vec<String>> {
+    let mut ids = Vec::new();
+    let mut record = Vec::with_capacity(255);
+    loop {
+        record.clear();
+        if input.by_ref().take(255).read_until(b'\n', &mut record)? == 0 {
+            return Ok(ids);
+        }
+        let id = record
+            .split(|b| matches!(b, 0 | b'\r' | b'\n'))
+            .next()
+            .unwrap_or_default();
+        if matches!(id.first(), None | Some(b'#' | b';')) {
+            continue;
+        }
+        let id = std::str::from_utf8(id).map_err(io::Error::other)?;
+        // A manifest ID is one component. Never join an absolute path to the Manager root.
+        if matches!(id, "." | "..") || id.contains(['/', '\\', ':']) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid package ID",
+            ));
+        }
+        ids.push(id.to_owned());
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::CStr;
-
-    fn assert_id(input: &[u8], expected: Option<&[u8]>) {
-        let mut record = [0; RECORD_CAPACITY];
-        record[..input.len()].copy_from_slice(input);
-        let id = terminate_mod_id(&mut record)
-            .then(|| CStr::from_bytes_until_nul(&record).unwrap().to_bytes());
-        assert_eq!(id, expected);
-    }
-
     #[test]
-    fn accepts_existing_mod_ids_and_strips_line_endings() {
-        assert_id(b"efmod.test.town_npc\r\n", Some(b"efmod.test.town_npc"));
-        assert_id(b"lzup.lua.creativemenu", Some(b"lzup.lua.creativemenu"));
-        assert_id(b"example\rignored\n", Some(b"example"));
+    fn comments_spaces_duplicates_and_crlf() {
+        let bytes = b"#comment\r\n;comment\n\n #literal \nefmod.test.town_npc\r\nlzup.lua.creativemenu\0ignored\nlzup.lua.creativemenu";
+        assert_eq!(
+            parse(&bytes[..]).unwrap(),
+            [
+                " #literal ",
+                "efmod.test.town_npc",
+                "lzup.lua.creativemenu",
+                "lzup.lua.creativemenu"
+            ]
+        );
     }
-
     #[test]
-    fn matches_legacy_comment_and_whitespace_rules() {
-        for input in [b"".as_slice(), b"\n", b"\r\n", b"#comment", b";comment"] {
-            assert_id(input, None);
+    fn preserves_legacy_record_boundary() {
+        let id = "x".repeat(255);
+        assert_eq!(
+            parse(format!("{id}next\n{id}\n").as_bytes()).unwrap(),
+            [id.clone(), "next".into(), id]
+        );
+    }
+    #[test]
+    fn rejects_path_components() {
+        for id in ["../pkg", "a/b", r"x\z", "..", "c:"] {
+            assert!(parse(id.as_bytes()).is_err());
         }
-        assert_id(b" #literal \n", Some(b" #literal "));
-        assert_id(b"demo;keep", Some(b"demo;keep"));
     }
-
     #[test]
-    fn reads_ids_as_bytes_and_stops_at_the_first_nul() {
-        let unicode = "旧模组".as_bytes();
-        assert_id(unicode, Some(unicode));
-        assert_id(b"legacy\xff\0ignored", Some(b"legacy\xff"));
-    }
-
-    #[test]
-    fn accepts_the_largest_legacy_record() {
-        let record = [b'x'; RECORD_CAPACITY - 1];
-        assert_id(&record, Some(&record));
-        assert_id(&[b'x'; RECORD_CAPACITY], None);
+    fn absent_mod_list_is_empty() {
+        let missing = std::env::temp_dir().join("rusttef-nonexistent-dir");
+        assert!(list(&missing).is_err());
+        assert!(mods(&missing).unwrap().is_empty());
     }
 }
