@@ -187,7 +187,7 @@ impl Array {
     }
 }
 
-unsafe extern "C" fn patchlib_array_create(n: usize, element: Handle) -> Handle {
+pub(crate) unsafe extern "C" fn patchlib_array_create(n: usize, element: Handle) -> Handle {
     let Some(new) = API.get().and_then(|a| a.new) else {
         return null_mut();
     };
@@ -213,7 +213,7 @@ unsafe extern "C" fn patchlib_array_empty(array: Handle) -> bool {
     unsafe { patchlib_array_length(array) == 0 }
 }
 
-unsafe extern "C" fn patchlib_array_element_size(array: Handle) -> usize {
+pub(crate) unsafe extern "C" fn patchlib_array_element_size(array: Handle) -> usize {
     let Some(api) = API.get() else { return 0 };
     let (Some(class), Some(size)) = (api.class, api.size) else {
         return 0;
@@ -368,7 +368,7 @@ unsafe fn copy_elements(
     true
 }
 
-unsafe extern "C" fn patchlib_array_copy_from_c(
+pub(crate) unsafe extern "C" fn patchlib_array_copy_from_c(
     dest: Handle,
     src: *const c_void,
     count: usize,
@@ -385,7 +385,11 @@ unsafe extern "C" fn patchlib_array_copy_from_c(
     }
 }
 
-unsafe extern "C" fn patchlib_array_copy_to_c(dest: Handle, src: Handle, count: usize) -> bool {
+pub(crate) unsafe extern "C" fn patchlib_array_copy_to_c(
+    dest: Handle,
+    src: Handle,
+    count: usize,
+) -> bool {
     // SAFETY: The caller keeps the managed array rooted and the destination
     // writable for count elements. Borrowed references are not new GC roots.
     unsafe {

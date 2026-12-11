@@ -4,6 +4,36 @@
 
 ## 未发布
 
+### 2026-12-12　0.4.0-dev　新版 LuaLoader 装入两个旧 Mod
+
+**小米 15 Ultra 的独立 ARM64 测试进程中，LuaLoader 4.0.0.0 构建 61 已读回 267/267 个 SDK 地址。** 两个原包均完成两轮加载、初始化与清理。测试进程使用本机 Terraria 1.4.6 构建 301763 的 IL2CPP 运行库和元数据。尚未从 Manager 启动 Unity 场景，维持原默认内核。
+
+#### 原来缺的 180 项怎样核对
+
+对照 [TEF-Project 147c843e 的 SDK 和实现](https://github.com/lzup333/TEF-Project/tree/147c843e20d3989f305fa98c859bf2bf2e317cbd/TEFKernel)、[LuaLoader 53a7f2f 的调用点](https://github.com/lzup333/TEFKernel-LuaLoader/tree/53a7f2f702e95cda12e5fae5d93b026d04e7b969/src)和 [v4.0.0.0 正式包](https://github.com/lzup333/TEFKernel-LuaLoader/releases/tag/v4.0.0.0)。正式包和旧包摘要见下方 0.3.0-dev 的样本表。内核自研代码使用 Rust。旧头文件用于核对 ABI，打包时从固定提交编入第三方 ShadowHook 和 libffi。
+
+| 在手机上做的检查 | 结果 |
+| --- | --- |
+| 0.3.0-dev 脱离游戏的正式包检查 | 87/267，缺 180 项 |
+| 0.4.0-dev 同条件检查 | 176/267，多出 89 项。脱离运行库时仍缺 91 项，常规装载在执行组件前拒绝缺项 |
+| 0.4.0-dev 绑定本机游戏运行库 | [测试](kernel/src/runtime/tests.rs)走 `Session::load`，从已装入的 LuaLoader 逐个读回全部 267 个变量并核对地址。此项验证二进制绑定，玩法逐项另验 |
+
+- [类型与集合](kernel/src/il2cpp/collections.rs)按 `api_patch_inspect.cpp` 的 `fill_type_vector` 接收托管 `System.Type`，避免重复转换。用真实托管对象复测泛型参数、二维数组双向扩容、整数列表和字典读写。用未上传 GPU 的纹理对象验证尺寸和 `Asset<Texture2D>` 引用读回。
+- [通用与指定签名回调](kernel/src/il2cpp/hooks.rs)对照 `patchlib_install_prepost_hook` 和 `patchlib_install_typed_hook`。手机首次执行对话时复现 libffi 跳入不可执行堆页崩溃。改用独立可写页，准备完成后切换为只读可执行再发布。不能确定按值结构体布局时拒绝通用挂接。
+- [组件回收](kernel/src/runtime.rs)在组件清理后核对回调所属的 ELF 可执行段。实测原包报告清理成功后，通用回调仍有 6 个，初始值为 5 个。释放动态库前停用遗漏的订阅并撤销对应的指定签名回调，撤销失败则保留库映射。修复后连续两轮均为 5 → 22 → 5，指定签名回调保持 1 个。停用的 libffi 跳板留到进程退出，测试只覆盖无游戏帧并发的启动与回收，未开放热卸载。
+- [游戏接口](kernel/src/il2cpp/game)接入城镇 NPC、物品与饰品、合成、图格、Buff、音频、消息和界面。[饰品测试](kernel/src/il2cpp/game/items.rs)覆盖同一素材的多个待处理项与重复撤销，素材由 Loader 释放。[按钮](kernel/src/il2cpp/game/ui.rs)按作用域校验和注销，复制旧接口借用的 RGBA8 后翻转行序并预乘透明度。另测 PCM 混音和注销、消息长度、截断、取消订阅和本地分发。
+
+#### 真机脚本和集中复测
+
+1. [手机脚本](tools/test-lualoader-android.ps1)只使用本机的两份旧 Mod 副本，按启用清单顺序运行。未绑定游戏运行库的对照曾出现 `init_mod` 成功但脚本报告找不到游戏类型。现在同时检查同进程的错误日志、Mod 回执和清理记录。原始结果位于本机 `临时文件/tefkernel/live-5275fe5d073b40748c992644f5190abe/`，常规套件记录在 `临时文件/tefkernel/phone-suite.log`。手机测试目录已清理。
+2. 青帽测试员 `efmod.test.town_npc` 1.0.1 注册 `town_probe`。登记时 ID 为 -1，初始化后按游戏的 NPC 数量分配为 697。未进世界时入住回调返回 false。在尚未生成到世界的托管 NPC 上调用 `GetChat`，两轮都得到 1、2、3、1。核对三件商品的物品 ID 和铜币价格为 (8, 50)、(28, 300)、(2350, 1250)，并核对头像回调与攻击配置。创意菜单 `lzup.lua.creativemenu` 1.2.0 两轮均返回“创造模式菜单已启用（拼音识别：全拼）”。
+3. Windows GNU 主机 39 项通过。Android ARM64 常规 44 项通过，使用独立进程执行的真实运行库集成测试另 1 项通过。Rust 格式、夹具格式和两个目标的 Clippy 严格检查均通过。
+4. [打包脚本](tools/build-tefkernel-android.ps1)校验 AArch64、16 KiB 段对齐、SONAME、依赖和入口。输出 `dist/RustTEFkernel-0.4.0-dev-Android-arm64.zip`，SHA-256 为 `b0ef517295b80f793f43f86c1c4bd83c852becaa9ce12411c2057870f7ddaede`，其中 `libtefkernel.android.arm64-v8a.so` 为 `efe00270c712dc9b784cc2c468dcf4f56b985f846c09ff1b17b2a31a0411dd3f`。包内仅有内核、版本信息和许可声明。保留 `compatibilityVerified=false`。
+
+**还需验证**　上述测试运行的是内核测试二进制。发布库经 JNI 和 Manager 引导进入游戏、实际入住和商店交易、创意菜单触控和取物、完整内容表扩展、资源显示与声音、联机、真实存档回退和同机性能均未通过本轮验收。按钮仍采用固定布局和单指命中，布局持久化与多点触控尚未接入。未替换手机上的内核或读写玩家角色和世界。
+
+## 旧版独立内核记录
+
 ### 2026-12-12　0.3.0-dev 独立 Rust 内核与 LuaLoader 新基线
 
 **当前不能替换玩家内核。** 已验证 ARM64 组件加载和部分旧 SDK 指针。真实 LuaLoader 在常规启动路径仍因接口不全而被拒绝。未在 Manager 中进世界，未对玩家档写入，未测帧时间、长期内存和热机性能。默认版本未变。

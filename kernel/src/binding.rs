@@ -13,8 +13,16 @@ pub(crate) struct Slot<'a> {
 
 pub(crate) struct Plan<'a> {
     pub(crate) factory: u64,
+    #[cfg(target_os = "android")]
+    pub(crate) code: Vec<std::ops::Range<usize>>,
     pub(crate) slots: Vec<Slot<'a>>,
     pub(crate) missing: Vec<&'a str>,
+}
+
+#[cfg(all(test, target_os = "android"))]
+thread_local! {
+    // Only the dedicated integration process loads the real domain.
+    pub(crate) static LIVE_DOMAIN:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
 }
 
 pub(crate) fn kernel_symbol(name: &[u8]) -> Option<*const c_void> {
@@ -27,10 +35,17 @@ pub(crate) fn kernel_symbol(name: &[u8]) -> Option<*const c_void> {
     // The simulated IL2CPP exports used by unit tests must never count
     // towards compatibility of a real binary.
     #[cfg(all(target_os = "android", not(test)))]
-    if let Some(address) = crate::il2cpp::symbol(name).or_else(|| crate::arrays::symbol(name)) {
+    let live = true;
+    #[cfg(all(target_os = "android", test))]
+    let live = LIVE_DOMAIN.get();
+    #[cfg(target_os = "android")]
+    if live
+        && let Some(address) = crate::il2cpp::symbol(name).or_else(|| crate::arrays::symbol(name))
+    {
         return Some(address);
     }
-    crate::sdk::symbol(name)
+    crate::il2cpp::game_symbol(name)
+        .or_else(|| crate::sdk::symbol(name))
         .or_else(|| crate::package::symbol(name))
         .or_else(|| crate::content::symbol(name))
 }
@@ -113,8 +128,29 @@ pub(crate) fn inspect<'a>(
         }
     }
     missing.sort_unstable();
+    let factory = entry.ok_or_else(|| format!("missing {factory}"))?;
+    #[cfg(target_os = "android")]
+    let code = {
+        use object::{ObjectSegment, SegmentFlags};
+        let mut code = Vec::new();
+        for segment in file.segments() {
+            if matches!(segment.flags(), SegmentFlags::Elf {p_flags} if p_flags & elf::PF_X != 0) {
+                let end = segment
+                    .address()
+                    .checked_add(segment.size())
+                    .ok_or("invalid code range")?;
+                code.push(segment.address() as usize..end as usize);
+            }
+        }
+        if !code.iter().any(|r| r.contains(&(factory as usize))) {
+            return Err("factory is outside the executable segments".into());
+        }
+        code
+    };
     Ok(Plan {
-        factory: entry.ok_or_else(|| format!("missing {factory}"))?,
+        factory,
+        #[cfg(target_os = "android")]
+        code,
         slots,
         missing,
     })

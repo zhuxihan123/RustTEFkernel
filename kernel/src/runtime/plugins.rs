@@ -5,6 +5,65 @@ use std::collections::BTreeMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
 
 use super::Native;
+use std::rc::{Rc, Weak};
+
+type Symbols = RefCell<BTreeMap<Vec<u8>, *const c_void>>;
+thread_local! {
+    static ACTIVE:RefCell<Vec<Weak<Symbols>>>=const{RefCell::new(Vec::new())};
+}
+
+// This is a cold path for native plugins opening their own SDK consumers.
+// Reject code, unaligned slots, and read-only mappings before any writes.
+unsafe extern "C" fn register_shared(handle: *mut c_void) -> bool {
+    if handle.is_null() {
+        return false;
+    }
+    let tables = ACTIVE.with_borrow(|a| a.iter().filter_map(Weak::upgrade).collect::<Vec<_>>());
+    let mut pending = BTreeMap::new();
+    for table in tables {
+        for (name, &value) in table.borrow().iter() {
+            let Ok(name) = std::ffi::CString::new(name.as_slice()) else {
+                return false;
+            };
+            // SAFETY: The SDK caller holds a live memdl handle on the loading thread.
+            let slot = unsafe { libc::dlsym(handle, name.as_ptr()) }.cast::<*const c_void>();
+            if !slot.is_null() {
+                pending.entry(slot).or_insert(value);
+            }
+        }
+    }
+    if pending.is_empty() {
+        return true;
+    }
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        return false;
+    };
+    for &ptr in pending.keys() {
+        let address = ptr as usize;
+        let writable = maps.lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            let Some((start, end)) = fields.next().and_then(|r| r.split_once('-')) else {
+                return false;
+            };
+            fields.next().is_some_and(|s| s.starts_with("rw-"))
+                && usize::from_str_radix(start, 16).is_ok_and(|s| address >= s)
+                && usize::from_str_radix(end, 16).is_ok_and(|e| {
+                    address
+                        .checked_add(size_of::<usize>())
+                        .is_some_and(|p| p <= e)
+                })
+        });
+        if !ptr.is_aligned() || !writable {
+            return false;
+        }
+    }
+    for (ptr, value) in pending {
+        // SAFETY: Trusted plugin ABI requires pointer-sized imports, writable
+        // and aligned as checked above. Consumers must unload before plugins.
+        unsafe { ptr.write(value) }
+    }
+    true
+}
 
 #[repr(C)]
 struct Info {
@@ -24,7 +83,7 @@ struct Operations {
 
 #[derive(Default)]
 struct Exports {
-    names: RefCell<BTreeMap<Vec<u8>, *const c_void>>,
+    names: Rc<Symbols>,
 }
 
 unsafe extern "C" fn register(
@@ -50,6 +109,7 @@ unsafe extern "C" fn register(
 
 pub(crate) fn symbol(name: &[u8]) -> Option<*const c_void> {
     match name {
+        b"tpf_register_shared_plugin_library" => Some(register_shared as *const c_void),
         b"tpf_register_symbol" => Some(register as *const c_void),
         _ => None,
     }
@@ -81,6 +141,7 @@ impl Plugin {
         if !unsafe { init(&raw mut *exports) } {
             return Err(format!("plugin {id} failed"));
         }
+        ACTIVE.with_borrow_mut(|a| a.push(Rc::downgrade(&exports.names)));
         Ok(Self {
             exports,
             cleanup: ops.cleanup,
@@ -95,6 +156,7 @@ impl Plugin {
 
 impl Drop for Plugin {
     fn drop(&mut self) {
+        ACTIVE.with_borrow_mut(|a| a.retain(|w| !w.ptr_eq(&Rc::downgrade(&self.exports.names))));
         if let Some(cleanup) = self.cleanup {
             // SAFETY: Same handle as initialize. No consumers remain.
             unsafe { cleanup(&raw mut *self.exports) };

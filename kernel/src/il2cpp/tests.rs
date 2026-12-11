@@ -260,7 +260,13 @@ fn method_signature_invocation_and_exception() {
     unsafe {
         assert!(symbol(b"patchlib_method_get_signature").is_some());
         assert!(symbol(b"patchlib_method_invoke_args").is_some());
-        assert!(symbol(b"patchlib_method_get_pointer").is_none());
+        assert!(symbol(b"patchlib_method_get_pointer").is_some());
+        let mut entry = handle();
+        assert_eq!(
+            collections::patchlib_method_get_pointer(std::ptr::from_mut(&mut entry).cast()),
+            handle()
+        );
+        assert!(collections::patchlib_method_get_pointer(null_mut()).is_null());
         assert_eq!(patchlib_method_get_param_count(null_mut()), -1);
         assert_eq!(patchlib_method_get_return_type(handle()), 3);
         assert_eq!(patchlib_method_get_token(handle()), 17);

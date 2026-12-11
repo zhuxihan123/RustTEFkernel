@@ -117,7 +117,13 @@ impl Registry {
         {
             return false;
         }
-        self.handles.remove(index);
+        let removed = self.handles.remove(index);
+        if kind == ITEM {
+            crate::il2cpp::forget_item(removed.as_ptr().cast());
+        }
+        if kind == NPC {
+            crate::il2cpp::forget_town(removed.as_ptr().cast());
+        }
         self.refresh_view();
         if let Some(base) = self.base {
             self.assign(kind, base);
@@ -136,7 +142,40 @@ thread_local! {
     static TABLES: RefCell<[Registry; 5]> = RefCell::default();
 }
 
+pub(crate) fn item_id(h: *mut c_void) -> Option<usize> {
+    TABLES.with_borrow(|t| {
+        let i = t[ITEM]
+            .handles
+            .iter()
+            .position(|p| p.as_ptr().cast::<c_void>() == h)?;
+        (i < t[ITEM].assigned).then_some(i + t[ITEM].base? as usize)
+    })
+}
+pub(crate) fn has_npc(h: *mut c_void) -> bool {
+    TABLES.with_borrow(|t| {
+        t[NPC]
+            .handles
+            .iter()
+            .any(|p| p.as_ptr().cast::<c_void>() == h)
+    })
+}
+#[cfg(target_os = "android")]
+pub(crate) fn npc(id: i32) -> *mut c_void {
+    get::<NPC>(id).cast()
+}
+#[cfg(all(test, target_os = "android"))]
+pub(crate) fn npc_by_name(loader: &CStr, owner: &CStr, name: &CStr) -> *mut c_void {
+    TABLES.with_borrow(|t| {
+        t[NPC]
+            .find([loader, owner, name])
+            .map_or(ptr::null_mut(), |p| p.as_ptr().cast())
+    })
+}
+pub(crate) fn buff(id: i32) -> *mut c_void {
+    get::<BUFF>(id).cast()
+}
 pub(crate) fn reset() {
+    crate::il2cpp::reset_services();
     TABLES.with(|tables| *tables.borrow_mut() = Default::default());
 }
 

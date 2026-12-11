@@ -2,11 +2,11 @@
 
 本仓库用 Rust 重写 TEFKernel，目标是在同一部安卓手机上继续使用 TEFManager、原引导、原版 LuaLoader 和旧 Mod。优先保护角色与世界。在玩法和存档正确的前提下，以同机帧时间、内存和启动耗时选择实现。首测为小米 15 Ultra、Android ARM64、Terraria 1.4.6（301763）。
 
-**0.3.0-dev 仍处于开发阶段。** 在手机独立测试进程中已对照新版 LuaLoader 的接口表，仍有未实现和依赖游戏环境的接口。真实 LuaLoader 尚无法启动。当前测试结果见[变更记录](CHANGELOG.md#未发布)。
+**0.4.0-dev 用官方 LuaLoader 4.0.0.0 在手机独立进程中初始化了青帽测试员和创意菜单。** 测试使用本机游戏的 IL2CPP 和元数据，已读回全部 267 个导入地址。尚未从 Manager 进世界，保留原默认内核。详见[变更记录](CHANGELOG.md#未发布)。
 
 ## 代码边界
 
-- 内核自研部分一律写 Rust，包含平台引导适配、SDK、组件和内容管理、存档。Cargo 直接生成内核动态库。仅 ShadowHook 等第三方依赖可使用其他语言。保留旧 C ABI 和旧文件格式。旧源码和旧调用方用于对照，不编入候选内核。
+- 内核自研部分一律写 Rust，包含平台引导适配、SDK、组件和内容管理、存档。Cargo 直接生成内核动态库。仅 ShadowHook、libffi 等第三方依赖可使用其他语言。保留旧 C ABI 和旧文件格式。旧源码和旧调用方用于对照，不编入候选内核。
 - Manager 负责选游戏、安装组件和启停 Mod。沿用其文件提供器与目录。外部 tefloader 装入内核，外部 LuaLoader 解释脚本。游戏由玩家自行准备，建议使用官方渠道。分发物不含游戏，兼容判断只看构建和能力，购买凭据和安装渠道不参与拦截。
 - 先验收安卓单机。Windows 在独立验证引导、分配器和 ABI 后再列入支持范围。遇到回归时退出游戏，整包换回已验证的内核，恢复同一关闭时点的测试档。禁止同一进程混用两份内核。
 
@@ -20,7 +20,7 @@
 
 ## 构建和复核
 
-在仓库根目录运行 PowerShell 7，准备 Rust 2024 工具链、`aarch64-linux-android` 目标、Android NDK、CMake 和 Ninja。脚本接收包含 CMake 与 Ninja 的 bin 目录。可把 `-ShadowHookSource` 换成 `-TefSource` 指向 TEF-Project 的 Git 仓库，此时仅导出[固定提交](https://github.com/lzup333/TEF-Project/tree/923fe11bd5c9536cdb3e4603a8d18d1fcd9aec4a/TEFKernel/libs/shadowhook)中的第三方目录。
+在仓库根目录运行 PowerShell 7，准备 Rust 2024 工具链、`aarch64-linux-android` 目标、Android NDK、CMake 和 Ninja。脚本接收包含 CMake 与 Ninja 的 bin 目录。默认从 ShadowHook 的同级目录 `libffi` 构建第三方 libffi，也可显式指定 `-LibffiSource`。可把这两个路径参数换成 `-TefSource` 指向 TEF-Project 的 Git 仓库，此时仅导出[固定提交](https://github.com/lzup333/TEF-Project/tree/923fe11bd5c9536cdb3e4603a8d18d1fcd9aec4a/TEFKernel/libs/shadowhook)中的第三方目录。
 
 ```powershell
 cargo fmt --manifest-path kernel/Cargo.toml -- --check
@@ -44,9 +44,19 @@ $build = @{
 
 [下载脚本](tools/get-lualoader.ps1)固定 lzup333 发布的 ZIP 和内部包的 SHA-256。更新时同时比较发行包、默认分支源码和实际 ARM64 符号。相同版本号可能对应不同接口。新包用 `TEF_LUA_SAMPLE`，旧包和旧动态库分别用 `TEF_LUA_PACKAGE` 和 `TEF_LUA_ORIGINAL`。旧包仅作回归对照。
 
-测试构建输出到 `target/tefkernel-android`。把 `kernel-tests`、新的 `fixture` 目录和已校验的包复制到手机独立临时目录。把上面的样本与审计路径改为手机路径，`TMPDIR` 指向该临时目录，`TEF_TEST_ROOT` 指向新复制的夹具。样本齐全时运行 `./kernel-tests --include-ignored --nocapture --test-threads=1`。仅有新版时分别运行 `--ignored --nocapture` 加测试名 `inspect_lualoader_sample`、`real_loader_metadata`、`incomplete_sdk_is_rejected_before_dlopen`、`sdk_component_from_package`。元数据测试仅对可信样本调用工厂与信息接口。测试 Loader 的回调只能证明调度顺序。
+测试构建输出到 `target/tefkernel-android`。把 `kernel-tests`、新的 `fixture` 目录和已校验的包复制到手机独立临时目录。把上面的样本与审计路径改为手机路径，`TMPDIR` 指向该临时目录，`TEF_TEST_ROOT` 指向新复制的夹具。样本齐全时运行 `./kernel-tests --include-ignored --nocapture --test-threads=1 --skip real_lua_mods`。仅有新版时分别运行 `--ignored --nocapture` 加测试名 `inspect_lualoader_sample`、`real_loader_metadata`、`incomplete_sdk_is_rejected_before_dlopen`、`sdk_component_from_package`。元数据测试仅对可信样本调用工厂与信息接口。测试 Loader 的回调只能证明调度顺序。
 
-## 补齐接口与验收顺序
+### 安卓真机独立进程回归
+
+完成 `-TestOnly` 构建后，在已安装原版 ARM64 游戏的测试机上单独运行以下命令。给出两个可信旧 Mod 所在的 Loader 目录，其中应有两个清单、两个 `lib` 目录和青帽测试员的 `Image`。脚本仅在手机临时目录内展开运行库和元数据，结束后清理本次目录。电脑保留本次导入和回调记录，路径为 `临时文件/tefkernel/live-*/`。
+
+```powershell
+./tools/test-lualoader-android.ps1 -Adb $env:ADB -ModRoot "$env:APPDATA/tefmanager/mods/lzup333.lualoader"
+```
+
+真实运行库与单元测试的模拟导出表必须分进程。真实进程通过 `Session::load` 读取启用清单，检查 Loader 成功持有两个 Mod、导入地址、运行 ID、对话、商品配置和清理。脚本额外检查 Loader 日志，因为 Lua 初始化报错时 `init_mod` 仍可能返回成功。运行库测试未启动 Unity 场景、Manager 引导或游戏存档流程。
+
+## 接口与验收顺序
 
 1. 新旧 Loader 按摘要分别保存。对照 `imports.txt` 和 `missing.txt`，按真实调用方区分依赖 IL2CPP 的接口、尚未实现的接口及允许为空的接口。当前默认拒绝任何缺项。只有旧调用方和实际二进制都支持缺项时才考虑放宽。
 2. 对照旧声明、实现和使用点，补齐类型、集合及带签名的回调。优先在加载时绑定。新增饰品撤销接口须与槽位分配、纹理排队和写入一起验证，覆盖先卸载、重复撤销、同资源多槽位及写入后再撤销。现有资源仍由原所有者释放。

@@ -155,14 +155,14 @@ pub(super) unsafe extern "C" fn patchlib_method_get_return_type(method: Handle) 
 #[repr(C)]
 #[derive(Default)]
 pub(super) struct Signature {
-    method: Handle,
-    is_instance: bool,
-    return_type: c_int,
-    arg_types: Vector,
-    arg_names: Vector,
-    token: c_int,
-    arg_type_handles: Vector,
-    return_type_handle: Handle,
+    pub(super) method: Handle,
+    pub(super) is_instance: bool,
+    pub(super) return_type: c_int,
+    pub(super) arg_types: Vector,
+    pub(super) arg_names: Vector,
+    pub(super) token: c_int,
+    pub(super) arg_type_handles: Vector,
+    pub(super) return_type_handle: Handle,
 }
 
 pub(super) unsafe extern "C" fn patchlib_method_signature_free(out: *mut Signature) -> bool {

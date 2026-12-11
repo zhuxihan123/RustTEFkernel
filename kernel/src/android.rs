@@ -64,16 +64,20 @@ pub unsafe extern "system" fn JNI_OnLoad(vm: *mut sys::JavaVM, _: *mut c_void) -
     sys::JNI_VERSION_1_6
 }
 
+pub(crate) fn initialize_hooks() -> Result<(), String> {
+    // SAFETY: The mode matches shadowhook.h. The library manages its own global state.
+    let status = unsafe { shadowhook_init(SHADOWHOOK_MODE_MULTI, false) };
+    if status != 0 {
+        return Err(format!("shadowhook_init failed ({status})"));
+    }
+    Ok(())
+}
 fn bootstrap(vm: JavaVM) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let storage = storage::Storage::discover(vm)?;
     if STORAGE.set(storage).is_err() {
         return Ok(());
     }
-    // SAFETY: The mode matches shadowhook.h. The library manages its own global state.
-    let status = unsafe { shadowhook_init(SHADOWHOOK_MODE_MULTI, false) };
-    if status != 0 {
-        return Err(format!("shadowhook_init failed ({status})").into());
-    }
+    initialize_hooks()?;
     // SAFETY: All addresses live for the process. ShadowHook accepts pending libraries
     // and publishes the trampoline with a release store before activating the proxy.
     let stub = unsafe {
@@ -129,6 +133,7 @@ unsafe extern "C" fn il2cpp_init(name: *const c_char) -> c_int {
         } else if let Some(storage) = STORAGE.get()
             && !STARTED.swap(true, Ordering::AcqRel)
         {
+            crate::il2cpp::install();
             match crate::runtime::start(&storage.root) {
                 Ok(()) => log(4, "Rust runtime started"),
                 Err(error) => log(6, &format!("Runtime start failed: {error}")),

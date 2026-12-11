@@ -6,6 +6,7 @@ pub(crate) mod plugins;
 mod tests;
 
 use std::ffi::{CString, c_void};
+use std::mem::ManuallyDrop;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -17,7 +18,9 @@ use modules::Module;
 use plugins::Plugin;
 
 struct Native {
-    library: Library,
+    library: ManuallyDrop<Library>,
+    bias: usize,
+    code: Vec<std::ops::Range<usize>>,
     factory: CString,
     package: Box<Package>,
 }
@@ -46,9 +49,11 @@ impl Native {
         // as in the old SDK. ELF validation is an ABI check, not a sandbox.
         let library = unsafe { memdl::open_library(&bytes) }?;
         // SAFETY: The plan, code and factory name come from the same image.
-        unsafe { bind_slots(&library, &factory, &plan) }?;
+        let bias = unsafe { bind_slots(&library, &factory, &plan) }?;
         Ok(Self {
-            library,
+            library: ManuallyDrop::new(library),
+            bias,
+            code: plan.code,
             factory,
             package,
         })
@@ -68,6 +73,25 @@ impl Native {
     }
 }
 
+impl Drop for Native {
+    fn drop(&mut self) {
+        // Startup rollback or isolated test teardown only, before any game
+        // frames. Never unload a live session while callbacks are in flight.
+        let belongs = |address: usize| {
+            address
+                .checked_sub(self.bias)
+                .is_some_and(|offset| self.code.iter().any(|range| range.contains(&offset)))
+        };
+        if il2cpp::detach_hooks(belongs) {
+            // SAFETY: This owner has finished component cleanup and removed
+            // its remaining hooks. Drop this library exactly once.
+            unsafe { ManuallyDrop::drop(&mut self.library) };
+        } else {
+            android::log(6, "Cannot detach component hooks, keeping image mapped");
+        }
+    }
+}
+
 /// Only call for an image matching the plan, before its factory executes.
 /// Production requires complete binding. The isolated metadata test also
 /// checks the subset that can run without an IL2CPP domain.
@@ -75,7 +99,7 @@ pub(crate) unsafe fn bind_slots(
     library: &Library,
     factory: &std::ffi::CStr,
     plan: &binding::Plan<'_>,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     // SAFETY: The factory was checked to be executable. Compute the load
     // bias from its actual address and check every dlsym result against
     // the defining image. A dependency's same-name export is not a slot.
@@ -101,7 +125,7 @@ pub(crate) unsafe fn bind_slots(
             dest.write(value);
         }
     }
-    Ok(())
+    Ok(bias)
 }
 
 // Field order keeps loaders alive through Mod cleanup, then releases module

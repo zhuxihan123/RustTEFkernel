@@ -188,6 +188,11 @@ impl Loader {
         })
     }
 
+    #[cfg(all(test, target_os = "android"))]
+    pub(crate) fn loaded_ids(&self) -> Vec<&std::ffi::CStr> {
+        self.mods.iter().map(|m| m.id.as_c_str()).collect()
+    }
+
     fn ops(&self) -> &LoaderOps {
         // SAFETY: The validated static table belongs to the enclosing session.
         unsafe { &*self.entry.ops }

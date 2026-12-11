@@ -3,6 +3,7 @@
 param(
     [Parameter(Mandatory,ParameterSetName='Snapshot')][string]$TefSource,
     [Parameter(Mandatory,ParameterSetName='ThirdParty')][string]$ShadowHookSource,
+    [Parameter(ParameterSetName='ThirdParty')][string]$LibffiSource,
     [Parameter(Mandatory)][string]$NdkRoot,
     [Parameter(Mandatory)][string]$CMakeBin,
     [switch]$TestOnly
@@ -22,6 +23,11 @@ if ($ShadowHookSource) {
     $build = Join-Path $work 'shadowhook-external-build'
     $baseCommit = $null
 }
+$ffiSource = if ($ShadowHookSource) {
+    if (!$LibffiSource) { $LibffiSource = Join-Path (Split-Path -Parent $source) 'libffi' }
+    (Resolve-Path -LiteralPath $LibffiSource).Path
+} else { Join-Path $work "libffi-$baseCommit" }
+$ffiBuild = "$build-ffi"
 $ndk = (Resolve-Path -LiteralPath $NdkRoot).Path
 $llvm = Join-Path $ndk 'toolchains/llvm/prebuilt/windows-x86_64/bin'
 $cmake = Join-Path (Resolve-Path -LiteralPath $CMakeBin).Path 'cmake.exe'
@@ -32,13 +38,13 @@ function Invoke-Checked([string]$Program, [string[]]$ToolArguments) {
     if ($LASTEXITCODE -ne 0) { throw "$Program exited with code $LASTEXITCODE" }
 }
 
-function Export-ShadowHook {
+function Export-Library([string]$name,[string]$source) {
     # Export only the pinned third-party tree, independent of local TEF edits.
-    $archive = Join-Path $work 'shadowhook.zip'
+    $archive = Join-Path $work "$name.zip"
     $mtime = Invoke-Checked git @('-C', $TefSource, '--no-replace-objects', 'show', '-s', '--format=%cI', $baseCommit)
     Invoke-Checked git @(
         '-C', $TefSource, '--no-replace-objects', 'archive', '--format=zip',
-        "--mtime=$mtime", "--output=$archive", "${baseCommit}:TEFKernel/libs/shadowhook"
+        "--mtime=$mtime", "--output=$archive", "${baseCommit}:TEFKernel/libs/$name"
     )
     $zip = [IO.Compression.ZipFile]::OpenRead($archive)
     try {
@@ -46,13 +52,23 @@ function Export-ShadowHook {
         # Upstream CMake globs its inputs. Refuse extra files in a stale cache.
         $files = @(Get-ChildItem -LiteralPath $source -File -Recurse -Force)
         if ($files.Count -ne @($zip.Entries | Where-Object Name).Count) {
-            throw "Unexpected ShadowHook files under $source"
+            throw "Unexpected $name files under $source"
         }
     } finally { $zip.Dispose() }
 }
 
-function Build-ShadowHook {
-    if ($TefSource) { Export-ShadowHook }
+function Build-NativeDependencies {
+    if ($TefSource) {
+        Export-Library 'shadowhook' $source
+        Export-Library 'libffi' $ffiSource
+    }
+    Invoke-Checked $cmake @(
+        '-S', $ffiSource, '-B', $ffiBuild, '-G', 'Ninja', "-DCMAKE_MAKE_PROGRAM=$ninja",
+        "-DCMAKE_TOOLCHAIN_FILE=$ndk/build/cmake/android.toolchain.cmake",
+        '-DANDROID_ABI=arm64-v8a', '-DANDROID_PLATFORM=android-24', '-DBUILD_SHARED_LIBS=OFF',
+        '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_POSITION_INDEPENDENT_CODE=ON'
+    )
+    Invoke-Checked $cmake @('--build', $ffiBuild, '--parallel', '6', '--target', 'libffi')
     Invoke-Checked $cmake @(
         '-S', $source, '-B', $build, '-G', 'Ninja', "-DCMAKE_MAKE_PROGRAM=$ninja",
         "-DCMAKE_TOOLCHAIN_FILE=$ndk/build/cmake/android.toolchain.cmake",
@@ -65,13 +81,13 @@ function Build-ShadowHook {
 function Build-Kernel {
     # Rust links with -nodefaultlibs. ShadowHook uses Clang's __clear_cache.
     $builtins = Invoke-Checked "$llvm/clang.exe" @("--target=${target}24", '-print-libgcc-file-name')
-    $flags = $androidFlags + @("-Lnative=$build", "-Clink-arg=$builtins")
+    $flags = $androidFlags + @("-Lnative=$build", "-Lnative=$ffiBuild", "-Clink-arg=$builtins")
     $options = @(
         '--manifest-path', $manifest, '--locked', '--target', $target,
         '--target-dir', (Join-Path $work 'cargo'), '--lib', '--message-format=json-render-diagnostics'
     )
     if ($TestOnly) {
-        $command = @('test', '--no-run')
+        $command = @('test', '--release', '--no-run')
         # Keep the Windows linker command below the ANSI response-file limit
         # even when the NDK path includes non-ASCII characters.
         $flags += '-Ccodegen-units=1'
@@ -137,6 +153,7 @@ function Test-AndroidBinary([string]$File) {
 function Write-Notices([string]$Destination, $Packages) {
     New-Item -ItemType Directory -Path $Destination | Out-Null
     Copy-Item -LiteralPath "$repo/LICENSE" -Destination "$Destination/RustTEFkernel-AGPL-3.0.txt"
+    Copy-Item -LiteralPath "$ffiSource/LICENSE" -Destination "$Destination/libffi.txt"
     foreach ($library in @('xdl', 'lss')) {
         Copy-Item -LiteralPath "$source/third_party/$library/LICENSE" -Destination "$Destination/$library.txt"
     }
@@ -163,7 +180,7 @@ $androidFlags = @(
     "-Clinker=$llvm/clang.exe", "-Clink-arg=--target=${target}24",
     '-Clink-arg=-Wl,-z,max-page-size=16384', '-Clink-arg=-Wl,--no-undefined'
 )
-Build-ShadowHook
+Build-NativeDependencies
 if ($TestOnly) { Build-TestLoader }
 $binary = Build-Kernel
 Test-AndroidBinary $binary
@@ -191,6 +208,7 @@ Write-Notices "$package/notices" $metadata.packages
     rusttefName = $kernel.name
     rusttefVersion = $kernel.version
     shadowHookSourceCommit = $baseCommit
+    libffiSourceCommit = $baseCommit
     preview = $true
     compatibilityVerified = $false
     warning = '开发测试包，旧 Mod 和真实存档兼容性尚未验证，请勿用于正式存档。'

@@ -7,7 +7,20 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr::null_mut;
 use std::sync::OnceLock;
 
+mod collections;
 mod field;
+#[cfg(target_os = "android")]
+mod hooks;
+#[cfg(target_os = "android")]
+pub(crate) use game::install;
+#[cfg(all(test, target_os = "android"))]
+pub(crate) use hooks::active_hooks;
+#[cfg(target_os = "android")]
+pub(crate) use hooks::detach_hooks;
+mod game;
+#[cfg(all(test, target_os = "android"))]
+pub(crate) use game::{check_assets, check_town, summary};
+pub(crate) use game::{forget_item, forget_town, reset_services, symbol as game_symbol};
 mod metadata;
 mod method;
 mod string;
@@ -81,6 +94,12 @@ il2cpp_api! {
     type_get_object(Handle) -> Handle,
     type_get_type(Handle) -> c_int,
     type_is_byref(Handle) -> bool,
+    array_new_full(Handle,*mut usize,*mut isize) -> Handle,
+    class_get_rank(Handle) -> c_int,
+    object_get_class(Handle) -> Handle,
+    class_from_system_type(Handle) -> Handle,
+    method_get_object(Handle, Handle) -> Handle,
+    method_get_from_reflection(Handle) -> Handle,
     object_new(Handle) -> Handle,
     object_unbox(Handle) -> Handle,
     gchandle_new(Handle, bool) -> Handle,
@@ -98,6 +117,7 @@ il2cpp_api! {
     method_get_token(Handle) -> u32,
     method_get_class(Handle) -> Handle,
     method_get_return_type(Handle) -> Handle,
+    method_is_generic(Handle) -> bool,
     method_is_instance(Handle) -> bool,
     method_get_name(Handle) -> Name,
     method_get_param_count(Handle) -> u32,
@@ -165,14 +185,33 @@ pub(crate) fn vanilla_count(class: &str) -> Option<i32> {
     }
 }
 
+extern "C" fn patchlib_thread_current() -> Handle {
+    // SAFETY: Resolved for this process. Querying attachment needs no thread handle.
+    API.get()
+        .and_then(|a| a.thread_current)
+        .map_or(null_mut(), |f| unsafe { f() })
+}
+unsafe extern "C" fn patchlib_thread_detach(thread: Handle) {
+    if !thread.is_null()
+        && let Some(detach) = API.get().and_then(|a| a.thread_detach)
+    {
+        // SAFETY: The calling Loader owns this attachment on the current thread.
+        unsafe { detach(thread) }
+    }
+}
 pub(crate) fn symbol(name: &[u8]) -> Option<*const c_void> {
+    let api = API.get()?;
+    use collections::*;
     use field::*;
     use metadata::*;
     use method::*;
     use string::*;
-    let api = API.get()?;
-    // Validate each wrapper's dependencies while binding Loader slots. Direct
-    // thread operations already have the exact ABI expected by the SDK.
+
+    #[cfg(target_os = "android")]
+    if let Some(f) = hooks::symbol(name) {
+        return Some(f);
+    }
+    // Validate dependencies before the Loader can execute.
     macro_rules! wrappers {
         ($($function:ident($($dep:ident),*)),+ $(,)?) => {
             $(if name == stringify!($function).as_bytes() {
@@ -181,12 +220,28 @@ pub(crate) fn symbol(name: &[u8]) -> Option<*const c_void> {
             })+
         }
     }
-    match name {
-        b"patchlib_thread_current" => return Some(api.thread_current? as *const c_void),
-        b"patchlib_thread_detach" => return Some(api.thread_detach? as *const c_void),
-        _ => {}
-    }
     wrappers! {
+        patchlib_thread_current(thread_current),
+        patchlib_thread_detach(thread_detach),
+        patchlib_array_resize_dimension(array_new_full,class_get_rank,object_get_class,runtime_invoke),
+        patchlib_method_get_pointer(),
+        patchlib_method_make_generic_instance(method_is_generic,method_get_object,method_get_from_reflection,method_get_class,object_get_class,runtime_invoke),
+        patchlib_type_make_generic_type(class_from_system_type,class_get_type,type_get_object,object_get_class,runtime_invoke),
+        patchlib_list_create(object_new,runtime_invoke,class_from_system_type),
+        patchlib_list_copy_from(object_get_class,field_set_value),
+        patchlib_list_get_array(object_get_class,field_get_value),
+        patchlib_list_add(object_get_class,runtime_invoke),
+        patchlib_list_remove(object_get_class,runtime_invoke),
+        patchlib_list_remove_at(object_get_class,runtime_invoke),
+        patchlib_list_clear(object_get_class,runtime_invoke),
+        patchlib_dictionary_create(object_new,runtime_invoke,class_from_system_type),
+        patchlib_dictionary_get_value(object_get_class,runtime_invoke),
+        patchlib_dictionary_set_value(object_get_class,runtime_invoke),
+        patchlib_dictionary_set_value_typed(object_get_class,runtime_invoke),
+        patchlib_dictionary_add(object_get_class,runtime_invoke),
+        patchlib_dictionary_remove(object_get_class,runtime_invoke),
+        patchlib_dictionary_length(object_get_class,runtime_invoke),
+        patchlib_dictionary_clear(object_get_class,runtime_invoke),
         patchlib_thread_attach(domain_get, thread_attach, thread_detach),
         patchlib_string_create(string_new),
         patchlib_string_length(string_length),
@@ -244,3 +299,6 @@ pub(crate) fn symbol(name: &[u8]) -> Option<*const c_void> {
     }
     None
 }
+
+#[cfg(all(test, target_os = "android"))]
+pub(crate) mod live;
